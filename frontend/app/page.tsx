@@ -3,18 +3,57 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 type Severity = "critical" | "high" | "medium" | "low";
+type Risk = "high" | "medium" | "low" | "info";
+type VerdictLevel = "malicious" | "suspicious" | "low_risk" | "no_threats_found";
 
 type Finding = {
   file_path: string;
   severity: Severity;
+  category: string;
   vulnerability_type: string;
   line_reference: string;
   code_snippet: string;
+  destination: string;
   explanation: string;
   suggested_fix: string;
+  source: "ai" | "static";
 };
 
-type FileSummary = { path: string; size: number; language: string };
+type Endpoint = {
+  host: string;
+  risk: Risk;
+  flags: string[];
+  reasons: string[];
+  sample: string;
+  count: number;
+  in_code: boolean;
+  locations: { path: string; line: number }[];
+};
+
+type Verdict = {
+  level: VerdictLevel;
+  summary: string;
+  reasons: string[];
+  source: "ai" | "rules";
+};
+
+type ScanStats = {
+  total_files: number;
+  text_files: number;
+  binary_files: number;
+  bytes_scanned: number;
+  pattern_hits: number;
+  ai_reviewed: number;
+  ai_eligible: number;
+};
+
+type FileSummary = {
+  path: string;
+  size: number;
+  language: string;
+  indicators: number;
+  partial: boolean;
+};
 type SkippedFile = { path: string; reason: string };
 
 type Stage =
@@ -22,39 +61,49 @@ type Stage =
   | "preparing"
   | "uploading"
   | "fetching_repo"
-  | "fetching_tree"
-  | "files_selected"
+  | "downloading"
+  | "static_scan"
   | "analyzing"
+  | "verdict"
   | "complete"
   | "error";
 
 type FinalReport = {
   repo: string;
+  verdict: Verdict | null;
   findings: Finding[];
+  endpoints: Endpoint[];
   scanned_files: FileSummary[];
   skipped_files: SkippedFile[];
+  stats: ScanStats;
+  notes: string[];
   errors: string[];
 };
 
+type Progress = { completed: number; total: number };
 type Mode = "github" | "upload";
+type Scope = "all" | "threats" | "vulnerabilities";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
-const GITHUB_STAGES: { key: Stage; label: string }[] = [
-  { key: "fetching_repo", label: "Fetching repository metadata" },
-  { key: "fetching_tree", label: "Fetching file tree" },
-  { key: "files_selected", label: "Selecting files to analyze" },
-  { key: "analyzing", label: "Analyzing files with LLM" },
+const SCAN_STAGES: { key: Stage; label: string }[] = [
+  { key: "static_scan", label: "Pattern-scanning every file" },
+  { key: "analyzing", label: "AI review of the highest-risk files" },
+  { key: "verdict", label: "Writing the verdict" },
   { key: "complete", label: "Scan complete" },
 ];
 
+const GITHUB_STAGES: { key: Stage; label: string }[] = [
+  { key: "fetching_repo", label: "Fetching repository metadata" },
+  { key: "downloading", label: "Downloading the full repository" },
+  ...SCAN_STAGES,
+];
+
 const UPLOAD_STAGES: { key: Stage; label: string }[] = [
-  { key: "preparing", label: "Reading selected files" },
+  { key: "preparing", label: "Reading the selected folder" },
   { key: "uploading", label: "Uploading to scanner" },
-  { key: "files_selected", label: "Selecting files to analyze" },
-  { key: "analyzing", label: "Analyzing files with LLM" },
-  { key: "complete", label: "Scan complete" },
+  ...SCAN_STAGES,
 ];
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -66,75 +115,106 @@ const SEVERITY_LABEL: Record<Severity, string> = {
   low: "Low",
 };
 
-// Must mirror backend EXTENSIONS — frontend pre-filter avoids uploading junk.
-const SUPPORTED_EXTS = [
-  ".py",
-  ".js",
-  ".jsx",
-  ".ts",
-  ".tsx",
-  ".mjs",
-  ".cjs",
-  ".java",
-  ".go",
-];
+const CATEGORY_LABEL: Record<string, string> = {
+  data_exfiltration: "Sends data out",
+  credential_theft: "Credential theft",
+  remote_code_execution: "Downloads & runs code",
+  backdoor: "Backdoor / remote control",
+  obfuscation: "Hidden / obfuscated code",
+  install_hook: "Runs automatically",
+  persistence: "Persistence",
+  evasion: "Evasion",
+  cryptominer: "Cryptominer",
+  destructive: "Destructive",
+  social_engineering: "Social engineering",
+  suspicious_endpoint: "Suspicious server",
+  suspicious_binary: "Opaque binary",
+  vulnerability: "Vulnerability",
+};
 
-// Mirrors backend SKIP_DIR_PARTS — same noise we'd skip anyway.
+const VERDICT_LABEL: Record<VerdictLevel, string> = {
+  malicious: "Malicious",
+  suspicious: "Suspicious",
+  low_risk: "Low risk",
+  no_threats_found: "No threats found",
+};
+
+// Dependency and cache folders are far too large to upload from a browser.
+// Everything else in the folder is sent, whatever its type.
 const SKIP_DIR_PARTS = new Set([
+  ".git",
   "node_modules",
-  "vendor",
-  "third_party",
-  "dist",
-  "build",
-  "out",
+  ".venv",
+  "venv",
+  "__pycache__",
   ".next",
   ".nuxt",
-  "target",
-  "bin",
-  "obj",
-  "__pycache__",
-  "venv",
-  ".venv",
-  "env",
-  ".git",
-  ".idea",
-  ".vscode",
-  "site-packages",
-  "tests",
-  "test",
-  "__tests__",
-  "spec",
-  "specs",
-  "examples",
-  "example",
-  "docs",
-  "doc",
-  "fixtures",
-  "mocks",
-  "__mocks__",
+  ".tox",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".gradle",
 ]);
 
-const MAX_FILE_BYTES = 80_000;
-const MAX_UPLOAD_FILES = 500;
-
-function hasSupportedExt(name: string): boolean {
-  const lower = name.toLowerCase();
-  return SUPPORTED_EXTS.some((ext) => lower.endsWith(ext));
-}
+const MAX_TEXT_BYTES = 1_000_000;
+const MAX_UPLOAD_FILES = 6000;
+const MAX_UPLOAD_BYTES = 60_000_000;
+const SNIFF_BYTES = 8192;
 
 function isInSkippedDir(relPath: string): boolean {
-  const parts = relPath.toLowerCase().split("/");
-  return parts.slice(0, -1).some((p) => SKIP_DIR_PARTS.has(p));
+  const parts = relPath.split("/");
+  return parts.slice(0, -1).some((p) => SKIP_DIR_PARTS.has(p.toLowerCase()));
 }
 
-type ReadyFile = { path: string; content: string; size: number };
+type ReadyFile = {
+  path: string;
+  content: string;
+  size: number;
+  binary: boolean;
+  head_hex: string;
+  truncated: boolean;
+};
+
+function toHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function readForUpload(f: File, path: string): Promise<ReadyFile> {
+  const head = new Uint8Array(await f.slice(0, SNIFF_BYTES).arrayBuffer());
+  const head_hex = toHex(head.subarray(0, 48));
+  const utf16le = head[0] === 0xff && head[1] === 0xfe;
+  const utf16be = head[0] === 0xfe && head[1] === 0xff;
+  // Binary files are not uploaded; their first bytes are enough to tell an
+  // executable or an encrypted archive from what the file name claims.
+  if (!utf16le && !utf16be && head.includes(0)) {
+    return { path, content: "", size: f.size, binary: true, head_hex, truncated: false };
+  }
+  const buf = await f.slice(0, MAX_TEXT_BYTES).arrayBuffer();
+  const encoding = utf16le ? "utf-16le" : utf16be ? "utf-16be" : "utf-8";
+  return {
+    path,
+    content: new TextDecoder(encoding).decode(buf),
+    size: f.size,
+    binary: false,
+    head_hex,
+    truncated: f.size > MAX_TEXT_BYTES,
+  };
+}
 
 async function prepareUpload(fileList: FileList): Promise<{
   files: ReadyFile[];
   rejected: { path: string; reason: string }[];
+  notes: string[];
 }> {
   const files: ReadyFile[] = [];
   const rejected: { path: string; reason: string }[] = [];
+  const notes: string[] = [];
+  let inSkippedDirs = 0;
+  let overCap = 0;
+  let totalBytes = 0;
 
   // Strip the common top-level folder prefix from webkitRelativePath so paths
   // look like "src/foo.py" rather than "my-project/src/foo.py".
@@ -153,34 +233,35 @@ async function prepareUpload(fileList: FileList): Promise<{
     let path = rel;
     if (prefix && path.startsWith(prefix)) path = path.slice(prefix.length);
 
-    if (!hasSupportedExt(path)) continue; // silently skip — would flood the list
     if (isInSkippedDir(path)) {
-      rejected.push({ path, reason: "in skipped directory" });
+      inSkippedDirs++;
       continue;
     }
-    if (f.size === 0) {
-      rejected.push({ path, reason: "empty file" });
+    if (f.size === 0) continue;
+    if (files.length >= MAX_UPLOAD_FILES || totalBytes >= MAX_UPLOAD_BYTES) {
+      overCap++;
       continue;
     }
-    if (f.size > MAX_FILE_BYTES) {
-      rejected.push({ path, reason: `exceeds ${MAX_FILE_BYTES} bytes` });
-      continue;
-    }
-    if (files.length >= MAX_UPLOAD_FILES) {
-      rejected.push({ path, reason: "upload cap reached" });
-      continue;
-    }
-    let text: string;
     try {
-      text = await f.text();
+      const ready = await readForUpload(f, path);
+      totalBytes += ready.content.length;
+      files.push(ready);
     } catch {
-      rejected.push({ path, reason: "could not read as text" });
-      continue;
+      rejected.push({ path, reason: "could not be read" });
     }
-    files.push({ path, content: text, size: f.size });
   }
 
-  return { files, rejected };
+  if (inSkippedDirs > 0) {
+    notes.push(
+      `${inSkippedDirs} file(s) inside dependency or cache folders (node_modules, .git, virtualenvs, …) were not uploaded or scanned.`,
+    );
+  }
+  if (overCap > 0) {
+    notes.push(
+      `${overCap} file(s) were left out because the folder exceeds the upload limit (${MAX_UPLOAD_FILES} files / ${MAX_UPLOAD_BYTES / 1_000_000} MB).`,
+    );
+  }
+  return { files, rejected, notes };
 }
 
 export default function Home() {
@@ -194,10 +275,14 @@ export default function Home() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [scanned, setScanned] = useState<FileSummary[]>([]);
   const [skipped, setSkipped] = useState<SkippedFile[]>([]);
+  const [skippedTotal, setSkippedTotal] = useState(0);
   const [findings, setFindings] = useState<Finding[]>([]);
-  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(
-    null,
-  );
+  const [endpoints, setEndpoints] = useState<Endpoint[]>([]);
+  const [stats, setStats] = useState<ScanStats | null>(null);
+  const [notes, setNotes] = useState<string[]>([]);
+  const [clientNotes, setClientNotes] = useState<string[]>([]);
+  const [staticProgress, setStaticProgress] = useState<Progress | null>(null);
+  const [progress, setProgress] = useState<Progress | null>(null);
   const [report, setReport] = useState<FinalReport | null>(null);
   const sourceRef = useRef<EventSource | null>(null);
 
@@ -212,30 +297,55 @@ export default function Home() {
     setErrorMessage(null);
     setScanned([]);
     setSkipped([]);
+    setSkippedTotal(0);
     setFindings([]);
+    setEndpoints([]);
+    setStats(null);
+    setNotes([]);
+    setClientNotes([]);
+    setStaticProgress(null);
     setProgress(null);
     setReport(null);
   };
 
-  const attachEventSource = (target: string) => {
+  const attachEventSource = (target: string, preSkipped: SkippedFile[] = []) => {
     sourceRef.current?.close();
     const es = new EventSource(target);
     sourceRef.current = es;
 
     es.addEventListener("status", (e) => {
       const data = JSON.parse((e as MessageEvent).data);
-      if (data.stage === "fetching_repo") setStage("fetching_repo");
-      else if (data.stage === "fetching_tree") setStage("fetching_tree");
+      if (data.stage === "static_scan") {
+        setStaticProgress({ completed: data.completed, total: data.total });
+      }
+      if (
+        data.stage === "fetching_repo" ||
+        data.stage === "downloading" ||
+        data.stage === "static_scan" ||
+        data.stage === "verdict"
+      ) {
+        setStage(data.stage);
+      }
+    });
+
+    es.addEventListener("static_complete", (e) => {
+      const data = JSON.parse((e as MessageEvent).data);
+      setStats(data.stats || null);
+      setEndpoints(data.endpoints || []);
+      setFindings(data.findings || []);
+      setNotes(data.notes || []);
     });
 
     es.addEventListener("files_selected", (e) => {
       const data = JSON.parse((e as MessageEvent).data);
+      const serverSkipped: SkippedFile[] = data.skipped || [];
       setScanned(data.scanned || []);
-      setSkipped(data.skipped || []);
-      setStage(data.scanned?.length ? "analyzing" : "complete");
-      if (data.scanned?.length) {
-        setProgress({ completed: 0, total: data.scanned.length });
-      }
+      setSkipped([...preSkipped, ...serverSkipped]);
+      setSkippedTotal(
+        preSkipped.length + (data.skipped_total ?? serverSkipped.length),
+      );
+      setStage("analyzing");
+      setProgress({ completed: 0, total: data.scanned?.length || 0 });
     });
 
     es.addEventListener("file_complete", (e) => {
@@ -250,6 +360,10 @@ export default function Home() {
       const data: FinalReport = JSON.parse((e as MessageEvent).data);
       setReport(data);
       setFindings(data.findings);
+      setEndpoints(data.endpoints);
+      setStats(data.stats);
+      setNotes(data.notes);
+      setScanned(data.scanned_files);
       setStage("complete");
       es.close();
       sourceRef.current = null;
@@ -290,12 +404,11 @@ export default function Home() {
     reset();
     setStage("preparing");
 
-    const { files, rejected } = await prepareUpload(folderFiles);
+    const { files, rejected, notes: uploadNotes } =
+      await prepareUpload(folderFiles);
     if (files.length === 0) {
       setStage("error");
-      setErrorMessage(
-        "No analyzable source files found in the selected folder.",
-      );
+      setErrorMessage("No readable files found in the selected folder.");
       return;
     }
 
@@ -322,12 +435,12 @@ export default function Home() {
       return;
     }
 
-    // Seed the skipped list with the client-side rejections so the user sees them.
-    if (rejected.length > 0) {
-      setSkipped(rejected.map((r) => ({ path: r.path, reason: r.reason })));
-    }
-
-    attachEventSource(`${API_BASE}/scan?job_id=${encodeURIComponent(jobId)}`);
+    setClientNotes(uploadNotes);
+    setStage("static_scan");
+    attachEventSource(
+      `${API_BASE}/scan?job_id=${encodeURIComponent(jobId)}`,
+      rejected,
+    );
   };
 
   const onSubmit = (e: React.FormEvent) => {
@@ -363,17 +476,12 @@ export default function Home() {
     return [...findings].sort(
       (a, b) =>
         order[a.severity] - order[b.severity] ||
+        Number(a.source !== "ai") - Number(b.source !== "ai") ||
         a.file_path.localeCompare(b.file_path),
     );
   }, [findings]);
 
-  const counts: Record<Severity, number> = {
-    critical: 0,
-    high: 0,
-    medium: 0,
-    low: 0,
-  };
-  for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
+  const allNotes = useMemo(() => [...clientNotes, ...notes], [clientNotes, notes]);
 
   const folderFileCount = folderFiles?.length ?? 0;
   const canSubmit =
@@ -384,10 +492,11 @@ export default function Home() {
   return (
     <main className="container">
       <header className="header">
-        <h1>AI Security Reviewer</h1>
+        <h1>AI Repository Threat Scanner</h1>
         <p>
-          Scan a public GitHub repository or a local folder for common security
-          vulnerabilities.
+          Check a public GitHub repository or a local folder before you run it:
+          which servers it talks to, whether it sends your data or credentials
+          anywhere, and whether it downloads and runs hidden code.
         </p>
       </header>
 
@@ -445,7 +554,7 @@ export default function Home() {
             </button>
             {folderFileCount > 0 && (
               <span className="folder-hint">
-                Source files will be filtered before upload.
+                Every file is scanned except dependency and cache folders.
               </span>
             )}
           </div>
@@ -461,20 +570,30 @@ export default function Home() {
 
       {errorMessage && <div className="error">{errorMessage}</div>}
 
+      {report?.verdict && <VerdictBanner verdict={report.verdict} />}
+
       {stage !== "idle" && (
-        <ProgressPanel stage={stage} progress={progress} mode={mode} />
+        <ProgressPanel
+          stage={stage}
+          progress={progress}
+          staticProgress={staticProgress}
+          mode={mode}
+        />
       )}
 
-      {(scanned.length > 0 || skipped.length > 0) && stage !== "idle" && (
-        <FileListPanel scanned={scanned} skipped={skipped} />
-      )}
+      {stats && <CoveragePanel stats={stats} notes={allNotes} />}
 
       {(findings.length > 0 || stage === "complete") && (
-        <ResultsPanel
-          counts={counts}
-          findings={sortedFindings}
-          stage={stage}
-          report={report}
+        <ResultsPanel findings={sortedFindings} stage={stage} report={report} />
+      )}
+
+      {stats && <EndpointsPanel endpoints={endpoints} />}
+
+      {(scanned.length > 0 || skipped.length > 0) && stage !== "idle" && (
+        <FileListPanel
+          scanned={scanned}
+          skipped={skipped}
+          skippedTotal={skippedTotal}
         />
       )}
     </main>
@@ -489,13 +608,157 @@ async function safeJson(res: Response): Promise<any | null> {
   }
 }
 
+function formatBytes(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} MB`;
+  if (n >= 1000) return `${Math.round(n / 1000)} KB`;
+  return `${n} B`;
+}
+
+function VerdictBanner({ verdict }: { verdict: Verdict }) {
+  return (
+    <section className={`verdict verdict-${verdict.level}`}>
+      <div className="verdict-head">
+        <span className="verdict-level">{VERDICT_LABEL[verdict.level]}</span>
+        <span className="verdict-source">
+          {verdict.source === "ai" ? "AI assessment" : "Rule-based assessment"}
+        </span>
+      </div>
+      <p className="verdict-summary">{verdict.summary}</p>
+      {verdict.reasons.length > 0 && (
+        <ul className="verdict-reasons">
+          {verdict.reasons.map((r, i) => (
+            <li key={i}>{r}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function CoveragePanel({ stats, notes }: { stats: ScanStats; notes: string[] }) {
+  return (
+    <section className="panel">
+      <h2>Coverage</h2>
+      <div className="stat-row">
+        <Stat value={stats.total_files.toLocaleString()} label="files in scope" />
+        <Stat
+          value={stats.text_files.toLocaleString()}
+          label={`pattern-scanned (${formatBytes(stats.bytes_scanned)})`}
+        />
+        <Stat
+          value={`${stats.ai_reviewed} / ${stats.ai_eligible}`}
+          label="candidate files read by AI"
+        />
+        <Stat value={stats.binary_files.toLocaleString()} label="binary files" />
+        <Stat value={stats.pattern_hits.toLocaleString()} label="pattern hits" />
+      </div>
+      {notes.length > 0 && (
+        <ul className="notes">
+          {notes.map((n, i) => (
+            <li key={i}>{n}</li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function Stat({ value, label }: { value: string; label: string }) {
+  return (
+    <div className="stat">
+      <span className="stat-value">{value}</span>
+      <span className="stat-label">{label}</span>
+    </div>
+  );
+}
+
+function EndpointsPanel({ endpoints }: { endpoints: Endpoint[] }) {
+  const notable = endpoints.filter((e) => e.risk !== "info");
+  const common = endpoints.filter((e) => e.risk === "info");
+  return (
+    <section className="panel">
+      <h2>
+        External servers{" "}
+        <span style={{ color: "var(--muted)", fontWeight: 400 }}>
+          ({endpoints.length})
+        </span>
+      </h2>
+      <p className="panel-hint">
+        Every host, IP and URL found anywhere in the repository, including ones
+        that were hidden in base64, hex or reversed strings.
+      </p>
+      {notable.length === 0 ? (
+        <p className="empty">
+          No flagged or unrecognised servers were found.
+        </p>
+      ) : (
+        <div className="endpoint-list">
+          {notable.map((e) => (
+            <EndpointRow key={e.host} endpoint={e} />
+          ))}
+        </div>
+      )}
+      {common.length > 0 && (
+        <details style={{ marginTop: 12 }}>
+          <summary>
+            {common.length} well-known or local host(s) (GitHub, package
+            registries, documentation sites, localhost…)
+          </summary>
+          <div className="endpoint-list">
+            {common.map((e) => (
+              <EndpointRow key={e.host} endpoint={e} />
+            ))}
+          </div>
+        </details>
+      )}
+    </section>
+  );
+}
+
+function EndpointRow({ endpoint: e }: { endpoint: Endpoint }) {
+  const extra = e.count - e.locations.length;
+  return (
+    <div className="endpoint">
+      <div className="endpoint-main">
+        <span className={`severity-badge ${e.risk}`}>{e.risk}</span>
+        <span className="endpoint-host">{e.host}</span>
+        {e.flags
+          .filter((f) => f !== "common")
+          .map((f) => (
+            <span key={f} className="chip">
+              {f}
+            </span>
+          ))}
+        {!e.in_code && <span className="chip muted">docs only</span>}
+      </div>
+      {e.reasons.length > 0 && (
+        <div className="endpoint-reason">{e.reasons.join(". ")}.</div>
+      )}
+      <div className="endpoint-detail">
+        <span className="endpoint-sample">{e.sample}</span>
+        <span className="endpoint-where">
+          {e.locations
+            .slice(0, 3)
+            .map((l) => `${l.path}:${l.line}`)
+            .join(", ")}
+          {extra > 0 || e.locations.length > 3
+            ? ` (+${Math.max(extra, 0) + Math.max(e.locations.length - 3, 0)} more)`
+            : ""}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function ProgressPanel({
   stage,
   progress,
+  staticProgress,
   mode,
 }: {
   stage: Stage;
-  progress: { completed: number; total: number } | null;
+  progress: Progress | null;
+  staticProgress: Progress | null;
   mode: Mode;
 }) {
   const stages = mode === "github" ? GITHUB_STAGES : UPLOAD_STAGES;
@@ -519,6 +782,12 @@ function ProgressPanel({
                   {progress.completed} / {progress.total}
                 </span>
               )}
+              {s.key === "static_scan" && staticProgress && (
+                <span style={{ marginLeft: "auto", color: "var(--muted)" }}>
+                  {staticProgress.completed.toLocaleString()} /{" "}
+                  {staticProgress.total.toLocaleString()}
+                </span>
+              )}
             </div>
           );
         })}
@@ -540,27 +809,36 @@ function ProgressPanel({
 function FileListPanel({
   scanned,
   skipped,
+  skippedTotal,
 }: {
   scanned: FileSummary[];
   skipped: SkippedFile[];
+  skippedTotal: number;
 }) {
   const visibleSkipped = skipped.slice(0, 50);
+  const skippedCount = Math.max(skippedTotal, skipped.length);
   return (
     <section className="panel">
       <h2>Files</h2>
       <div className="two-col">
         <div>
           <h4 style={{ marginTop: 0, color: "var(--muted)", fontSize: 12 }}>
-            Scanned ({scanned.length})
+            Read by AI ({scanned.length})
           </h4>
           {scanned.length === 0 ? (
-            <p className="empty">No files selected for analysis.</p>
+            <p className="empty">No files needed an AI review.</p>
           ) : (
             <ul className="file-list">
               {scanned.map((f) => (
                 <li key={f.path}>
                   <span className="lang">{f.language}</span>
                   <span>{f.path}</span>
+                  {f.partial && <span className="reason">excerpts</span>}
+                  {!f.partial && f.indicators > 0 && (
+                    <span className="reason">
+                      {f.indicators} pattern hit{f.indicators === 1 ? "" : "s"}
+                    </span>
+                  )}
                 </li>
               ))}
             </ul>
@@ -568,16 +846,19 @@ function FileListPanel({
         </div>
         <div>
           <h4 style={{ marginTop: 0, color: "var(--muted)", fontSize: 12 }}>
-            Skipped ({skipped.length})
+            Not read by AI ({skippedCount})
           </h4>
           {skipped.length === 0 ? (
-            <p className="empty">Nothing skipped.</p>
+            <p className="empty">
+              Nothing with code in it was left out. Files not listed here were
+              pattern-scanned and had nothing for the AI to look at.
+            </p>
           ) : (
             <details open={skipped.length <= 20}>
               <summary>
-                {skipped.length <= 50
+                {skippedCount <= 50
                   ? "Show all"
-                  : `Showing first 50 of ${skipped.length}`}
+                  : `Showing first 50 of ${skippedCount}`}
               </summary>
               <ul className="file-list">
                 {visibleSkipped.map((f) => (
@@ -596,24 +877,47 @@ function FileListPanel({
 }
 
 function ResultsPanel({
-  counts,
-  findings,
+  findings: allFindings,
   stage,
   report,
 }: {
-  counts: Record<Severity, number>;
   findings: Finding[];
   stage: Stage;
   report: FinalReport | null;
 }) {
-  const total = SEVERITIES.reduce((acc, s) => acc + (counts[s] || 0), 0);
+  const [scope, setScope] = useState<Scope>("all");
   const { active, toggle, clear } = useSeverityFilter();
+
+  const threatCount = allFindings.filter(
+    (f) => f.category !== "vulnerability",
+  ).length;
+  const vulnCount = allFindings.length - threatCount;
+  const findings =
+    scope === "all"
+      ? allFindings
+      : allFindings.filter(
+          (f) => (f.category === "vulnerability") === (scope === "vulnerabilities"),
+        );
+
+  const counts: Record<Severity, number> = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+  };
+  for (const f of findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
+  const total = findings.length;
 
   const isFiltering = active.size > 0;
   const visibleFindings = isFiltering
     ? findings.filter((f) => active.has(f.severity))
     : findings;
   const visibleCount = visibleFindings.length;
+  const scopes: { key: Scope; label: string }[] = [
+    { key: "all", label: `All (${allFindings.length})` },
+    { key: "threats", label: `Malicious behaviour (${threatCount})` },
+    { key: "vulnerabilities", label: `Vulnerabilities (${vulnCount})` },
+  ];
 
   return (
     <section className="panel">
@@ -623,6 +927,20 @@ function ResultsPanel({
           ({isFiltering ? `${visibleCount} of ${total}` : total})
         </span>
       </h2>
+
+      <div className="scope-tabs">
+        {scopes.map((s) => (
+          <button
+            key={s.key}
+            type="button"
+            className={"scope-tab" + (scope === s.key ? " active" : "")}
+            onClick={() => setScope(s.key)}
+            aria-pressed={scope === s.key}
+          >
+            {s.label}
+          </button>
+        ))}
+      </div>
 
       <div className="severity-summary">
         {SEVERITIES.map((s) => {
@@ -661,7 +979,7 @@ function ResultsPanel({
           {isFiltering
             ? "No findings match the selected severities."
             : stage === "complete"
-              ? "No vulnerabilities reported by the model."
+              ? "Nothing was flagged in this view."
               : "No findings yet — analysis still running."}
         </p>
       ) : (
@@ -712,6 +1030,17 @@ function FindingCard({ finding }: { finding: Finding }) {
           {SEVERITY_LABEL[finding.severity]}
         </span>
         <span className="finding-title">{finding.vulnerability_type}</span>
+        <span className="chip">
+          {CATEGORY_LABEL[finding.category] || finding.category}
+        </span>
+        {finding.source === "static" && (
+          <span
+            className="chip muted"
+            title="Found by pattern matching, not confirmed by the AI review"
+          >
+            pattern match
+          </span>
+        )}
         <span className="finding-path">
           {finding.file_path}
           {finding.line_reference ? `:${finding.line_reference}` : ""}
@@ -724,14 +1053,22 @@ function FindingCard({ finding }: { finding: Finding }) {
             <pre className="code">{finding.code_snippet}</pre>
           </div>
         )}
+        {finding.destination && (
+          <div>
+            <h4>Server involved</h4>
+            <pre className="code">{finding.destination}</pre>
+          </div>
+        )}
         <div>
-          <h4>Why it matters</h4>
+          <h4>What it does</h4>
           <p>{finding.explanation}</p>
         </div>
-        <div>
-          <h4>Suggested fix</h4>
-          <p>{finding.suggested_fix}</p>
-        </div>
+        {finding.suggested_fix && (
+          <div>
+            <h4>What to do</h4>
+            <p>{finding.suggested_fix}</p>
+          </div>
+        )}
       </div>
     </div>
   );

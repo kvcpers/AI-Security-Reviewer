@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -10,7 +9,7 @@ import httpx
 GITHUB_API = "https://api.github.com"
 
 _REPO_URL_RE = re.compile(
-    r"^https?://github\.com/(?P<owner>[\w.\-]+)/(?P<repo>[\w.\-]+?)(?:\.git)?/?$",
+    r"^https?://github\.com/(?P<owner>[\w.\-]+)/(?P<repo>[\w.\-]+?)(?:\.git)?(?:/(?:tree|blob)/[^?#]*|/)?(?:[?#].*)?$",
     re.IGNORECASE,
 )
 
@@ -39,13 +38,6 @@ class RepoRef:
     @property
     def slug(self) -> str:
         return f"{self.owner}/{self.repo}"
-
-
-@dataclass
-class TreeEntry:
-    path: str
-    size: int
-    sha: str
 
 
 def parse_repo_url(url: str) -> RepoRef:
@@ -101,34 +93,56 @@ class GitHubClient:
             raise RepoPrivate("Repository is private — only public repos are supported")
         return data
 
-    async def list_tree(self, ref: RepoRef, branch: str) -> list[TreeEntry]:
-        response = await self._get(
-            f"/repos/{ref.owner}/{ref.repo}/git/trees/{branch}",
-            params={"recursive": "1"},
-        )
-        payload = response.json()
-        entries: list[TreeEntry] = []
-        for item in payload.get("tree", []):
-            if item.get("type") != "blob":
-                continue
-            entries.append(
-                TreeEntry(
-                    path=item["path"],
-                    size=int(item.get("size") or 0),
-                    sha=item["sha"],
-                )
-            )
-        return entries
+    async def download_tarball(self, ref: RepoRef, branch: str, max_bytes: int) -> bytes:
+        """Fetch the whole branch as one .tar.gz, held in memory.
 
-    async def get_file_content(self, ref: RepoRef, path: str) -> str:
-        response = await self._get(
-            f"/repos/{ref.owner}/{ref.repo}/contents/{path}"
-        )
-        payload = response.json()
-        if payload.get("encoding") != "base64":
-            raise GitHubError(f"Unexpected file encoding for {path}")
-        raw = base64.b64decode(payload["content"])
+        One request instead of one per file, so a full-repo scan does not burn
+        through the API rate limit. The redirect goes to codeload.github.com;
+        httpx drops the Authorization header on that cross-origin hop.
+        """
+        chunks: list[bytes] = []
+        total = 0
         try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return raw.decode("utf-8", errors="replace")
+            async with self._client.stream(
+                "GET",
+                f"/repos/{ref.owner}/{ref.repo}/tarball/{branch}",
+                follow_redirects=True,
+                timeout=httpx.Timeout(30.0, read=120.0),
+            ) as response:
+                if response.status_code == 404:
+                    raise RepoNotFound("Repository archive not found (is the repository empty?)")
+                if response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0":
+                    raise RateLimited(
+                        "GitHub API rate limit exceeded. Add a GITHUB_TOKEN or wait for reset."
+                    )
+                if response.status_code >= 400:
+                    raise GitHubError(f"GitHub returned {response.status_code} for the repository archive")
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise GitHubError(
+                            f"Repository archive is larger than {max_bytes // 1_000_000} MB "
+                            "(raise MAX_ARCHIVE_MB to scan it)"
+                        )
+                    chunks.append(chunk)
+        except httpx.HTTPError as exc:
+            raise GitHubError(f"Download failed: {exc.__class__.__name__}") from exc
+        return b"".join(chunks)
+
+    async def list_release_assets(self, ref: RepoRef) -> list[str]:
+        """Names of files attached to recent releases. Best effort."""
+        try:
+            response = await self._client.get(
+                f"/repos/{ref.owner}/{ref.repo}/releases", params={"per_page": "5"}
+            )
+            if response.status_code != 200:
+                return []
+            names: list[str] = []
+            for release in response.json():
+                for asset in release.get("assets", []):
+                    name = str(asset.get("name", ""))[:120]
+                    if name and name not in names:
+                        names.append(name)
+            return names
+        except (httpx.HTTPError, ValueError, AttributeError, TypeError):
+            return []
