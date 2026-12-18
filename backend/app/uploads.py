@@ -17,6 +17,9 @@ class UploadedFile:
     path: str
     content: str
     size: int
+    binary: bool = False
+    head: bytes = b""
+    truncated: bool = False
 
 
 @dataclass

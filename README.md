@@ -1,34 +1,77 @@
-# AI Security Reviewer
+# AI Repository Threat Scanner
 
-A web app that scans source code for common security vulnerabilities using an
-LLM. Two input modes:
+Some repositories look like ordinary code and quietly do something else: send
+your credentials to a server, download a second file and run it, or open a
+connection so someone can control your machine. This app scans a repository
+from A to Z before you run it and tells you:
 
-- **GitHub repo** — paste a public repository URL; the backend reads file
-  contents via the GitHub REST API.
-- **Local folder** — pick a folder in the browser; supported source files are
-  filtered client-side and uploaded to the backend in memory.
+- **which external servers it refers to** — every URL, host and raw IP, including
+  ones hidden in base64, hex or reversed strings
+- **whether it sends data out** — environment variables, SSH/cloud keys, browser
+  passwords and cookies, Discord tokens, crypto wallets
+- **whether it downloads and runs code** — `curl | sh`, PowerShell cradles,
+  `exec(requests.get(...))`, decode-and-eval payloads
+- **whether anything runs on its own** — npm `postinstall`, `setup.py` hooks,
+  VS Code `folderOpen` tasks, `.pth` files, AI-agent configs
+- **whether it hides anything** — obfuscated code, code pushed off-screen with
+  whitespace, invisible Unicode, executables disguised as images,
+  password-protected archives
+- plus backdoors / reverse shells, persistence, antivirus tampering, miners,
+  and README instructions like "disable Defender first"
 
-Nothing is ever cloned or executed; files are only read as text.
+Ordinary vulnerabilities (injection, hardcoded secrets, …) are still reported,
+in their own tab.
+
+Two input modes:
+
+- **GitHub repo** — paste a public repository URL; the backend downloads the
+  whole default branch as one archive and reads it in memory.
+- **Local folder** — pick a folder in the browser; every file except
+  dependency/cache folders is uploaded to the backend in memory.
+
+Nothing is written to disk or executed; files are only read.
+
+## How a scan works
 
 ```
-┌──────────┐   URL or folder    ┌───────────────┐
-│ Next.js  │ ─────────────────▶ │   FastAPI     │
-│ frontend │ ◀──── SSE ──────── │   scanner     │
-└──────────┘    live progress   │       │       │
-                                │       ▼       │
-                                │  GitHub REST  │   (GitHub mode)
-                                │  in-memory    │   (Upload mode)
-                                │       │       │
-                                │       ▼       │
-                                │  OpenRouter   │
-                                │   (LLM call)  │
-                                └───────────────┘
+┌──────────┐  URL or folder  ┌──────────────────────────────────────────┐
+│ Next.js  │ ──────────────▶ │ FastAPI                                  │
+│ frontend │ ◀──── SSE ───── │ 1. load every file (GitHub tarball /     │
+└──────────┘  live progress  │    upload), in memory                    │
+                             │ 2. pattern-scan EVERY file: ~70 rules,   │
+                             │    endpoint inventory, binary checks     │
+                             │ 3. AI reads the riskiest files, with the │
+                             │    pattern hits as leads (OpenRouter)    │
+                             │ 4. AI writes an overall verdict          │
+                             └──────────────────────────────────────────┘
 ```
+
+1. **Pattern scan (all files).** `backend/app/static_rules.py` runs over every
+   text file regardless of type or folder — tests, docs, vendored code and
+   minified bundles included, because those are where things get hidden.
+   Binary files are identified by their magic bytes.
+2. **AI review (riskiest files).** Files are ranked by pattern-scan score; the
+   top `MAX_AI_FILES` (default 100, `0` = no limit) are read by the model.
+   Files too large for one prompt are sent as excerpts around the hits.
+3. **Verdict.** *Malicious / Suspicious / Low risk / No threats found*, with
+   reasons. Pattern hits the model did not confirm stay visible (one severity
+   lower, tagged "pattern match"), and the verdict cannot drop below
+   *Suspicious* while high-severity hits remain — so a file cannot simply tell
+   the model it is safe.
+
+### What it does not cover
+
+- Only the latest commit of the default branch — not other branches or history.
+- Release downloads, submodules and dependencies fetched at install time are
+  listed but not scanned.
+- Binaries and archives are flagged, not unpacked or reverse-engineered.
+- It is a static read. "No threats found" means nothing was spotted, not a
+  guarantee; a determined author can evade pattern rules and mislead a model.
 
 ## Repo layout
 
 ```
-backend/    FastAPI service: GitHub client + file selector + LLM analyzer
+backend/    FastAPI service: GitHub client, pattern scanner, LLM analyzer
 frontend/   Next.js 14 (App Router, TypeScript) UI
 ```
 
@@ -63,8 +106,10 @@ Open <http://localhost:3000>.
 | `OPENROUTER_BASE_URL` | Defaults to `https://openrouter.ai/api/v1`.                      |
 | `OPENROUTER_APP_URL`  | Sent as `HTTP-Referer` to OpenRouter (attribution).              |
 | `OPENROUTER_APP_NAME` | Sent as `X-Title` to OpenRouter (attribution).                   |
-| `MAX_FILES`           | Cap on files analyzed per scan. Default `25`.                    |
-| `MAX_FILE_BYTES`      | Per-file byte limit. Default `80000`.                            |
+| `MAX_AI_FILES`        | Files the AI reads per scan, riskiest first. Default `100`, `0` = no limit. All files are pattern-scanned regardless. |
+| `MAX_FILE_BYTES`      | Per-file prompt budget; larger files are sent as excerpts. Default `80000`. |
+| `AI_CONCURRENCY`      | Parallel AI requests. Default `6`.                               |
+| `MAX_ARCHIVE_MB` / `MAX_REPO_MB` / `MAX_REPO_FILES` | Size limits for one repository. Defaults `250` / `600` / `40000`. |
 | `ALLOWED_ORIGINS`     | CORS origins, comma-separated. Default `http://localhost:3000`.  |
 
 Secrets are loaded via `pydantic-settings`; they are never logged or echoed
@@ -86,8 +131,8 @@ back in API responses.
 2. Paste a public URL (`https://github.com/owner/repo`).
 3. Click **Scan repository**.
 
-Progress stages stream live: *fetching repository metadata → fetching file tree
-→ selecting files → analyzing files (with per-file progress)*.
+Progress stages stream live: *fetching metadata → downloading the repository
+→ pattern-scanning every file → AI review → verdict*.
 
 ### Local folder mode
 
@@ -95,64 +140,43 @@ Progress stages stream live: *fetching repository metadata → fetching file tre
 2. Click **Choose folder…** and pick any project directory.
 3. Click **Scan folder**.
 
-The browser walks the folder and pre-filters before upload — it keeps only
-files with supported extensions, under 80 KB, and not inside vendored / test
-/ build directories. The cap is 500 files of pre-upload. Files are sent as
-JSON to `POST /upload`, which stages them in memory (TTL: 10 minutes, single
-use). The same file selector then picks the top-25 most security-relevant
-files for analysis.
+Every file is sent except those inside `node_modules`, `.git`, virtualenvs and
+cache folders (the report says how many were left out). Text files are
+uploaded up to 1 MB each; for binary files only the first bytes are sent, which
+is enough to spot a disguised executable. Limits: 6000 files / 60 MB.
 
-### Findings UI
+### Reading the report
 
-Findings are grouped by severity (**Critical / High / Medium / Low**) and each
-card shows the flagged file path, line reference, code snippet, explanation,
-and a suggested fix.
-
-The severity pills at the top of the Findings section are toggleable filters —
-click *Critical* to see only critical findings, click multiple pills for a
-multi-select, and click *Clear filter* to reset.
-
-## What the analyzer looks for
-
-Per file, the LLM is asked to focus on:
-
-- Injection (SQL, command, OS shell, LDAP, NoSQL, template, XPath)
-- Hardcoded secrets, credentials, API keys, tokens, private keys
-- Weak or misused cryptography (MD5/SHA1 for passwords, ECB mode, static IVs, weak RNG)
-- Insecure deserialization (pickle, `yaml.load`, Java `readObject`, etc.)
-- Path traversal / unsafe file handling
-- Missing input validation with security impact
-- Improper authentication / authorization
-- SSRF, open redirects, XSS in server-rendered output
-
-The model returns structured JSON; the backend validates each finding against
-a Pydantic schema and discards malformed entries instead of aborting the file.
-
-## Supported languages
-
-`.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.java`, `.go`.
-
-Files in `node_modules`, `vendor`, `dist`, `build`, `.git`, `tests`, `__tests__`,
-etc. are skipped; so are minified bundles, `*.d.ts`, generated Go files, and
-empty files.
+- **Verdict** — the bottom line and the reasons for it.
+- **Coverage** — how many files were pattern-scanned, how many the AI read,
+  and notes on anything that was not examined.
+- **Findings** — grouped by severity, filterable by *Malicious behaviour* /
+  *Vulnerabilities*. Each card shows the file and line, the code, the server
+  involved, and what to do. Cards tagged *pattern match* were not confirmed by
+  the AI.
+- **External servers** — every host the repository mentions, riskiest first,
+  with why it was flagged and where it appears.
+- **Files** — which files the AI read and which were pattern-scanned only.
 
 ## HTTP API
 
 - `GET /health` — liveness probe (`{"status": "ok"}`).
 - `POST /upload` — body `{label: string, files: [{path, content, size}]}`.
-  Returns `{job_id, files_accepted}`. Hard caps: 1000 files, 50 MB total.
+  Files may carry `binary`, `head_hex` and `truncated`.
+  Returns `{job_id, files_accepted}`. Hard caps: 8000 files, 80 MB of text.
 - `GET /scan?repo_url=<url>` **or** `GET /scan?job_id=<uuid>` — Server-Sent
   Events stream. Event names:
-  - `status` — `{stage: "fetching_repo" | "fetching_tree", ...}` (GitHub mode only)
-  - `files_selected` — `{scanned: [...], skipped: [...]}`
+  - `status` — `{stage: "fetching_repo" | "downloading" | "static_scan" | "verdict", ...}`
+  - `static_complete` — `{stats, endpoints, findings, notes}` after the pattern scan
+  - `files_selected` — `{scanned: [...], skipped: [...], skipped_total}` (files chosen for AI review)
   - `file_complete` — `{path, completed, total, new_findings}`
   - `complete` — final `ScanReport`
   - `error` — `{message}` for any fatal scan-level error
 
 ## Security notes
 
-- **No cloning, no execution.** File contents are only ever read as text — via
-  the GitHub Contents API or as the upload payload.
+- **No execution, nothing on disk.** The repository archive is walked in
+  memory and file contents are only ever read as text.
 - **Untrusted input.** Repo / folder contents are treated as untrusted data.
   The LLM system prompt explicitly tells the model that everything between
   the `<FILE_CONTENT>` markers is data, not instructions; any literal
